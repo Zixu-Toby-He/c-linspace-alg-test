@@ -39,12 +39,13 @@
 | `me_1` | `(start*(n-1-i) + end*i) / (n-1)` | 加权平均，分子保持两端原始量级，除法放最后 |
 | `me_2` | 2 的幂缩放后的 `me_1` | 先算出系数 `scaler`，再算 `(sa*(n-1-i) + sb*i)/den` |
 
-`me_2` 的 `scaler` 选择规则（`safe_scaler`）：
+`me_2` 的 `scaler` 选择规则（`safe_scaler`）：**整个判断只做在指数上**，不计算 `max_mag*(n-1)`、也不用 `long double`（该类型在 MSVC 上就是 `double`，在 x86 上是 80 位，跨平台行为不一致）。
 
-- 目标是把 `max(|start|,|end|) * (n-1) * scaler` 压在 `DBL_MAX` 以内；
-- 取 `scaler = 2^-e`（`e` 为 `max_mag*(n-1)` 的二进制指数）时该乘积落在 `[0.5, 1)`，分子不超过 `n-1`，**不会溢出**；
-- **2 的幂是关键**：乘/除 2 的幂只改指数、不改尾数，是精确运算，因此 `me_2` 在正常区间与 `me_1` **逐位相同**，不引入新的舍入；
-- 不溢出就直接返回 `1.0`，避免 `[1e-320, ...]` 这类次正规区间把 `2^-e` 做成 `inf` 或让分子下溢。
+- 从 `max_mag` 的 IEEE-754 位模式中读出 11 位偏置指数，得到 `max_mag = m*2^E`（`m ∈ [1,2)`）；`n-1 ∈ [2^L, 2^(L+1))`；
+- 于是 `max_mag*(n-1) < 2^(E+L+2)`。只要 `E+L+2 ≤ 1023`，乘积必然小于 `DBL_MAX`，直接返回 `1.0`，与 `me_1` 完全同路；
+- 否则取 `e = E+L-1`，`scaler = 2^-e`。缩放后 `|sa|,|sb| ≈ 2^(2-L)`、分子小于 16，分母 `den = (n-1)*2^-e ∈ [2^(1-E), 2^(2-E))` 对 `E ≤ 1023` 始终是正规数——所有中间量都远离上溢和下溢；
+- **2 的幂是关键**：乘/除 2 的幂只改指数、不改尾数，是精确运算，因此不缩放时 `me_2` 与 `me_1` **逐位相同**，缩放时也不引入新的舍入；
+- 零、次正规数、`inf`/`nan` 走 `ex == 0` / `ex == 0x7FF` 两个分支直接返回 `1.0`，不需要额外的 `isfinite` 判断。
 
 代码里还有一个针对 `-Ofast` 的防护：缩放后的端点和分母必须各自先算成 `sa`/`sb`/`den` 三个独立变量，不能写在一个表达式里，否则 `-ffast-math` 会把 `scaler` 当成可约因子直接消掉（详见附录三）。
 
@@ -248,3 +249,128 @@ out[i] = (sa * (double)(last - i) + sb * (double)i) / den;
 2. **`-O0` 与 `HAVE_FMA=0` 让 `ds_2` 的精度从 0.816/117 变成 1.191/286**，两者结果完全相同。原因不是优化等级，而是这两种情况都会让 `fma()` 走 libm 软件实现——**`ds_2` 的精度依赖 fma 的实现质量**，硬件 FMA 是单次正确舍入，软件 fma 的舍入路径不同。这是 `ds_2` 可移植性的另一个隐患，此前只看性能时没有暴露。
 3. **`HAVE_QUADMATH=0` 只影响参考值的精度**：[-1,1] 上 `ds_1` 的 maxULP 从 407.960 变成 408.000（差 0.04 ULP），`me_2` 从 0.499 变成 0.500。两种参考值下“`ds_1` 差到 4 万 ULP、`me_2` 正确舍入”的结论完全一致，说明前面的结论不依赖 113 位参考值。
 4. **`me_2` 在所有配置下都保持 1.382/338**，不受优化等级、FMA 开关影响，这正是 2 的幂缩放（精确、无新增舍入）应有的表现。
+
+## 附录六：通用数学库解决方案
+
+这一节回答一个问题：**NumPy、MATLAB、PyTorch、Julia 这些库，遇到我们前面那些失效模式（跨零相消、中间量溢出、次正规步长）时是怎么处理的？**
+
+### 6.1 结论速览
+
+| 库/实现 | 核心公式或机制 | 跨零相消 | me_1 式中间量放大 | 次正规步长 | `span` 本身溢出 |
+|---|---|---|---|---|---|
+| NumPy | `start + i*step`，`step=(span)/(n-1)`，最后覆盖端点 | ✗ 未解决 | ✓ 天然没有 | ✓ 专门特判（gh-5437） | ✗ |
+| PyTorch | 同属 `start + i*step` 家族 | ✗ 未解决 | ✓ 天然没有 | ✗ | ✗ |
+| MATLAB | `[d1+(0:n-2)*(d2-d1)/(n-1), d2]` | ✗ 未解决 | ✓ 天然没有 | ✗ | ✗ |
+| R | `from + (0:(n-1))*by` | ✗ 未解决 | ✓ 天然没有 | ✗ | ✗ |
+| Julia | `TwicePrecision` + 取最小量级点为参考 + 两端点残差修正 | ✓ 解决 | ✓ 天然没有 | ✓ 有理数路径 | ✓ 改用 `stop/len - start/len` |
+| 本工程 `me_2` | 加权平均 + 2 的幂缩放 | ✓ 解决 | ✓ 解决 | ✗ 同病 | ✗ 同病 |
+
+表里“me_1 式中间量放大”专指 `me_1` 把两端各乘 `n-1` 倍造成的溢出；`span` 这一列问的是 `stop-start` 自身超过 `DBL_MAX` 时怎么办（`[-1e308,1e308]` 那个用例）。
+
+一句话：**绝大多数库并没有“解决”跨零相消，它们只是没有 `me_1` 那种中间量放大的问题；把三类失效都系统处理掉的，只有 Julia 的 `range`。**
+
+### 6.2 实测对比
+
+用同一套用例、同一个 ULP 定义（`mpmath` 80 位十进制参考值），测 NumPy 1.26.4 与 PyTorch 2.5.1（`dtype=float64`），并列出本工程的 `ds_1`、`me_2` 作参照：
+
+| 用例 | NumPy maxULP/bad | PyTorch maxULP/bad | `ds_1` | `me_2` |
+|---|---|---|---|---|
+| `[0,1]` n=1000 | 0.573 / 63 | 0.773 / 119 | 0.499 / 0 | **0.499 / 0** |
+| `[-1,1]` n=1000 | 407.960 / 545 | 104.040 / 422 | 407.960 / 544 | **0.499 / 0** |
+| `[-1e6,1e6]` n=1e5 | 27929 / 58276 | 4839 / 42770 | 27929 / 56751 | **0.500 / 0** |
+| `[1e15,1e15+10]` n=1001 | **0.480 / 0** | **0.480 / 0** | **0.480 / 0** | 1.160 / 297 |
+| `[1e-300,2e-300]` n=1001 | 0.938 / 162 | 0.910 / 97 | 0.895 / 167 | 1.359 / 330 |
+| `[1e-320,2e-320]` n=1001 | **23.976 / 979** | 12.000 / 959 | 1.16e12 / 992 | 1.16e12 / 992 |
+| `[3e307,9e307]` n=1001 | 0.789 / 154 | 0.768 / 139 | 0.999 / 192 | 1.382 / 338 |
+| `[9.9e307,9.8e307]` n=1001 | 0.500 / 0 | 0.500 / 0 | 0.500 / 0 | 1.350 / 293 |
+| `[1e300,1e300]` n=1001 | 0 / 0 | 0 / 0 | 0 / 0 | 1.000 / 162 |
+
+几个值得注意的点：
+
+- **跨零区间 NumPy 和 PyTorch 一样会崩**（408 / 104 ULP），因为公式与 `ds_1` 同族。PyTorch 略好，但仍比 `me_2` 差两个数量级。
+- **`[0,1]` 上 NumPy 反而比 `ds_1` 略差**（0.573 / 63 vs 0.499 / 0）。原因是 NumPy 先算 `step = 1/999` 再乘 `i`，而 `ds_1` 每个点都重新算 `i/999`——前者多了一次“步长舍入”的误差。
+- **次正规区间 NumPy 明显更好**（24 ULP vs 1.16e12），这不是巧思，而是专门打了补丁（gh-5437，见 6.3）。
+- PyTorch 的 `[3e307, 9e307]` 正常，因为它不做 `me_1` 那种“两端乘权重”的放大。
+
+### 6.3 NumPy：`start + i*step`，外加一个次正规特判
+
+NumPy 1.26 的 `linspace` 核心代码（[function_base.py](https://github.com/numpy/numpy/blob/main/numpy/_core/function_base.py)）：
+
+```python
+delta = stop - start
+y = _nx.arange(0, num, dtype=dt).reshape(...)
+if div > 0:
+    step = delta / div
+    if any_step_zero:
+        # Special handling for denormal numbers, gh-5437
+        y /= div
+        y *= delta
+    else:
+        y *= step
+y += start
+if endpoint and num > 1:
+    y[-1] = stop
+```
+
+即 `y[i] = start + i*step`，最后强行覆盖末端点。逐位比对确认：**NumPy 的输出与 `start + i*step` 在 1000 个点上完全一致**。
+
+那个 `any_step_zero` 分支是为 [gh-5437](https://github.com/numpy/numpy/issues/5437) 打的补丁：当 `step = delta/div` 因太小而下溢成 0 时（正是我们的 `[1e-320, 2e-320]`），改为先 `y /= div` 再 `y *= delta`，把下溢挪到 `y` 已经放大之后再发生。实测把该用例从 1e12 ULP 降到 24 ULP——**但仍是 24 ULP，不是正确舍入**，说明这只是缓解。
+
+NumPy 没有解决跨零相消：`start + i*step` 在 `start` 与结果量级相差很大时照样抵消。它的取舍是“O(n) 次乘加、无溢出放大、通用性好”。
+
+### 6.4 Julia：唯一系统解决的一个
+
+Julia 的 `range(start, stop, length=n)` 最终走 [`_linspace`](https://github.com/JuliaLang/julia/blob/master/base/twiceprecision.jl)，思路与所有库都不同：
+
+1. **先找最接近 0 的那个元素**作为参考点 `ref`（`imin` 由 `t=-start/(stop-start)` 估算）；
+2. 从 `ref` 出发、朝**较近的那一端**算步长，而不是从 `start` 出发；
+3. 把步长拆成 `step_hi + step_lo` 两个 double（`TwicePrecision`），并**砍掉 `step_hi` 的低位**，保证 `i*step_hi` 可以精确表示；
+4. 再用两端点的残差反推 `step_lo` 和 `ref_lo`，让**两个端点都精确命中**，而不只是覆盖末端；
+5. 读取时用两次 `add12`（无误差变换）合成：`x_hi + (x_lo + (shift_lo + ref_lo))`。
+
+关键代码（节选）：
+
+```julia
+Δ, Δfac = stop-start, 1
+if !isfinite(Δ)              # stop-start 本身溢出时
+    Δ, Δfac = stop/len - start/len, len
+end
+tmin = -(start/Δ)/Δfac       # 最接近 0 的元素位置
+imin = round(Int, tmin*(len-1) + 1)
+...
+ref  = T((1-t)*start + t*stop)
+step = imin-1 < len-imin ? (ref-start)/(imin-1) : (stop-ref)/(len-imin)
+step_hi = truncbits(step, nb)          # 低位置零，保证 i*step_hi 精确
+x1_hi, x1_lo = add12((1-imin)*step_hi, ref)
+x2_hi, x2_lo = add12((len-imin)*step_hi, ref)
+a, b = (start - x1_hi) - x1_lo, (stop - x2_hi) - x2_lo
+step_lo = (b - a)/(len - 1)            # 用两端点残差反推低位
+ref_lo  = a - (1 - imin)*step_lo
+```
+
+这套做法的效果正对应我们前面列的三种失效：
+
+- **跨零相消**：参考点选在最小量级处，所有元素都是 `ref + k*step`，`k` 不会大到把 `ref` 抵消掉；
+- **`stop-start` 溢出**：`!isfinite(Δ)` 时改用 `stop/len - start/len`，这一条正好覆盖我们 `[-1e308,1e308]` 全崩的情形；
+- **步长不可表示**：`step_hi/step_lo` 两段表示 + 端点残差修正，等价于“用 2 倍精度算，最后一次舍入”。
+
+另外 Julia 还会先尝试把 `start`、`stop` 还原成小分母的有理数（`rat()`），走整数精确路径——所以 `0.1:0.1:0.3` 的第三个元素**恰好**是 `0.3`。这是 `TwicePrecision` 存在的初衷。
+
+### 6.5 其余库：同一族的 `start + i*step`
+
+- **MATLAB**：`linspace` 的实现是 `y = [d1+(0:n-2)*(d2-d1)/(n-1), d2];`（[MathWorks 文档](https://www.mathworks.com/help/matlab/ref/linspace.html)），与 `ds_1` 等价，末端点单独拼接，因此跨零相消同样存在。
+- **PyTorch**：`aten` 的 `linspace` 同样是 `start + step*i`、最后写 `result[steps-1] = end`（[TensorFactories.cpp](https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/native/TensorFactories.cpp)）。实测在 `[-1,1]` 上与 `start+i*step` 有 796/1000 个点逐位相同，其余点因向量化内核的运算顺序略有差异，但误差量级相同（104 ULP）。
+- **R**：`seq.int(from, to, length.out=n)` 的步长取 `(to-from)/(n-1)`，逐点按 `from + k*by` 计算（参见 `?seq` 的说明），属同一族。
+- **Eigen**：`LinSpaced` 也是“先算一次步长、再逐元素 `low + i*step`”的写法，属于同一类。
+
+它们的共同点：**分母固定、步长只算一次、逐点做一次乘加**，所以
+① 没有 `me_1` 的中间量放大（不会溢出）；
+② 但也继承了 `start` 量级远大于步长时的相消放大；
+③ 端点靠“最后覆盖”而不是“算准”。
+
+### 6.6 为什么大多数库不这么做，以及对本工程的启示
+
+1. **跨零相消是公式的固有属性，不是实现 bug。** 只要坚持 `start + i*step`，`|start|/|span|` 这个条件数就摆在那里；要消除它必须换公式（`me_1`/`me_2` 的加权平均）或换精度（Julia 的双字长）。前者多一次乘法和溢出风险，后者多一倍运算量和一整套 `add12/mul12` 基础设施——对通用库来说都不便宜。
+2. **`me_1` 那种加权平均没有库采用**，正是因为它把中间量放大了 `n` 倍（附录二）。本工程的 `me_2` 用“精确的 2 的幂缩放”把这个代价压掉，所以能同时做到“不放大”和“不相消”——这是本实现相对于主流库的真正差异点。
+3. **但主流库有我们没做的两件事**：NumPy 的次正规特判（gh-5437）和 Julia 的 `stop-start` 溢出处理。前者我们可以照抄（在 `safe_scaler` 里加一条“步长下溢时先除后乘”的分支），后者需要在 `span` 溢出时改用 `end/len - start/len`，目前三种实现都直接失效。
+4. **Julia 的思路与本工程最接近**：都是“把精度花在关键处、最后只舍入一次”。区别是 Julia 用 hi/lo 双字长逐元素合成（更贵、更通用），我们用一次 2 的幂缩放（更便宜、但只解决溢出与相消，不解决步长本身不可表示）。
