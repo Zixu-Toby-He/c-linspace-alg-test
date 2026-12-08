@@ -199,16 +199,22 @@ static void ensure_parent_dir(const char *path)
 
 // ------------------------- 精度评估 -------------------------
 
-// 返回 double 在 |x| 量级下的一个 ULP
+// 返回 double 在 |x| 量级下的一个 ULP。
+//
+// 注意次正规数：|x| < 2^-1022 时，指数已经压到底，相邻可表示数的间距
+// 固定是 DBL_TRUE_MIN = 2^-1074，不能用 2^(e-53) 去算——那样会把
+// ULP 算小 2^k 倍（k 可达 50+），任何正常误差都会被放大成天文数字。
 static long double ulp_of(long double x)
 {
-	if (x == 0.0L)
+	long double ax = fabsl(x);
+	if (ax < 0x1p-1022L)
 	{
-		return 1e-323L;
+		// 零与次正规数
+		return 0x1p-1074L;
 	}
 
 	int exp2 = 0;
-	frexpl(fabsl(x), &exp2);
+	frexpl(ax, &exp2);
 	return ldexpl(1.0L, exp2 - 53);
 }
 
