@@ -19,6 +19,12 @@ int linspace_ds_2(double start, double end, uint32_t n, double *out);
 int linspace_me_1(double start, double end, uint32_t n, double *out);
 
 // 防溢出版：2 的幂缩放后走 me_1 形式，正常区间与 me_1 逐位相同
-int linspace_me_2(double start, double end, uint32_t n, double *out);
+int linspace_md_1(double start, double end, uint32_t n, double *out);
+
+// 同 md_1，但把加权和 "sa*(n-1-i) + sb*i" 用 fma 合成一次舍入
+int linspace_md_2(double start, double end, uint32_t n, double *out);
+
+// 按区间特征转发：同号窄带走 ds_2，其余（跨零/非有限/分子可精确）走 md_1
+int linspace_dispatch(double start, double end, uint32_t n, double *out);
 
 #endif

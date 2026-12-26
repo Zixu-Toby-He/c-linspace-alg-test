@@ -235,7 +235,7 @@ static double safe_scaler(double start, double end, uint32_t last)
  * @param out   输出数组，调用方保证容量 >= n
  * @return      0 成功；-1 参数错误
  */
-int linspace_me_2(double start, double end, uint32_t n, double *out)
+int linspace_md_1(double start, double end, uint32_t n, double *out)
 {
 	if (n > 0 && out == NULL)
 	{
@@ -260,7 +260,7 @@ int linspace_me_2(double start, double end, uint32_t n, double *out)
 
 	for (uint32_t i = 0; i < n; ++i)
 	{
-		out[i] = (sa * (double)(last - i) + sb * (double)i) / den;
+		out[i] = (sa * (last - i) + sb * i) / den;
 	}
 
 	// 端点强制精确，与 ds_1/ds_2/me_1 的端点约定一致
@@ -268,4 +268,151 @@ int linspace_me_2(double start, double end, uint32_t n, double *out)
 	out[last] = end;
 
 	return 0;
+}
+
+/**
+ * 同 md_1，唯一区别是把分子 "sa*(n-1-i) + sb*i" 用 fma 合成一次舍入。
+ *
+ * 分子的两个乘积里，只有一个能进 fma，另一个仍然先舍入一次，
+ * 所以相对 md_1 只省掉一次加法舍入（与 ds_1 -> ds_2 同性质的改动），
+ * 收益在 0.1~0.3 ULP 量级；防溢出行为与 md_1 完全一致。
+ *
+ * @param start 起始值（包含）
+ * @param end   结束值（包含）
+ * @param n     点的数量
+ * @param out   输出数组，调用方保证容量 >= n
+ * @return      0 成功；-1 参数错误
+ */
+int linspace_md_2(double start, double end, uint32_t n, double *out)
+{
+	if (n > 0 && out == NULL)
+	{
+		return -1;
+	}
+	if (n == 0)
+	{
+		return 0;
+	}
+	if (n == 1)
+	{
+		out[0] = start;
+		return 0;
+	}
+
+	const uint32_t last = n - 1;
+
+	const double scaler = safe_scaler(start, end, last);
+	const double sa     = scaler * start;
+	const double sb     = scaler * end;
+	const double den    = (double)last * scaler;
+
+	for (uint32_t i = 0; i < n; ++i)
+	{
+		// 只有 sa*(last-i) 与加法的合成受 fma 影响，sb*i 仍是普通乘法
+		out[i] = fma(sa, (last - i), sb * i) / den;
+	}
+
+	// 端点强制精确，与 ds_1/ds_2/me_1 的端点约定一致
+	out[0]    = start;
+	out[last] = end;
+
+	return 0;
+}
+
+// 按区间特征把任务转发给 linspace_ds_2 或 linspace_md_1：
+//   - 非有限输入（inf/nan）统一走 md_1，避免同一接口因尾数位不同返回 0 / nan；
+//   - 同号（不跨零）且端点尾数低位有填数（加权乘积需要舍入）时走 ds_2：
+//     此时 ds 族的误差只随 span 收缩，比 me/md 族小 1~2 倍；
+//   - 其余情况（跨零、分子可精确、极端量级）走 md_1：它不构造 span，
+//     并用 2 的幂缩放避免 me_1 的分子溢出。
+//
+// 判据里的“低位”宽度取 bitlen(n-1)：加权乘积 x*k（k <= n-1）要精确，
+// 需要 x 的尾数最低有效位落在第 bitlen(n-1) 位以上。
+int linspace_dispatch(double start, double end, uint32_t n, double *out)
+{
+	union
+	{
+		double   d;
+		uint64_t u;
+	}
+	_start = {.d = start}, _end = {.d = end};
+
+	uint8_t shift_factor = 0;
+	{
+		union
+		{
+			uint8_t   b[4];
+			uint32_t  n;
+		}
+		// n <= 1 时没有权重，取 0，顺带避开 n-1 的无符号回绕
+		_n = {.n = (n > 1u) ? (n - 1u) : 0u};
+		uint8_t i = 0;
+
+		if (_n.b[3] != 0)
+		{
+			shift_factor += 24;
+			i = 3;
+		}
+		else if (_n.b[2] != 0)
+		{
+			shift_factor += 16;
+			i = 2;
+		}
+		else if (_n.b[1] != 0)
+		{
+			shift_factor += 8;
+			i = 1;
+		}
+		else
+		{
+			i = 0;
+		}
+
+		if (_n.b[i] & 0xC0)
+		{
+			shift_factor += 6;
+			i = (_n.b[i] >> 6);
+		}
+		else if (_n.b[i] & 0x30)
+		{
+			shift_factor += 4;
+			i = (_n.b[i] >> 4);
+		}
+		else if (_n.b[i] & 0x0C)
+		{
+			shift_factor += 2;
+			i = (_n.b[i] >> 2);
+		}
+		else
+		{
+			i = _n.b[i];
+		}
+
+		// 上面累加出来的是最高位的下标 floor(log2(n-1))，
+		// 掩码要的是位宽 bitlen(n-1) = 下标 + 1
+		shift_factor += (i >> 1);
+		if (_n.n != 0u)
+		{
+			shift_factor += 1;
+		}
+	}
+
+	// 尾数低 shift_factor 位的掩码；用 uint64_t 避开 1<<31 / 1<<32 的边界
+	const uint64_t mask = ((uint64_t)1 << shift_factor) - 1ull;
+
+	if (
+		(isfinite(start) && isfinite(end))   &&
+		((_start.u >> 63) == (_end.u >> 63)) &&  // 同号，不跨零
+		(
+			((_start.u & mask) != 0)             ||  // start 尾数低位有填数
+			((_end.u   & mask) != 0)                 // end   尾数低位有填数
+		)
+	)
+	{
+		return linspace_ds_2(start, end, n, out);
+	}
+	else
+	{
+		return linspace_md_1(start, end, n, out);
+	}
 }

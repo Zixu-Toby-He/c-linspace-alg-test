@@ -34,7 +34,8 @@ static const bench_impl_t g_bench[] =
 	{ "ds_1", linspace_ds_1 },
 	{ "ds_2", linspace_ds_2 },
 	{ "me_1", linspace_me_1 },
-	{ "me_2", linspace_me_2 },
+	{ "md_1", linspace_md_1 },
+	{ "md_2", linspace_md_2 },
 };
 
 #define BENCH_COUNT ((int)(sizeof(g_bench) / sizeof(g_bench[0])))

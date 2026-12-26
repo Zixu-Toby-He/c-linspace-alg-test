@@ -60,7 +60,8 @@ static const impl_t g_impls[] =
 	{ "ds_1", "start + (end-start)*(i/(n-1))",            linspace_ds_1 },
 	{ "ds_2", "fma(end-start, i/(n-1), start)",           linspace_ds_2 },
 	{ "me_1", "(start*(n-1-i) + end*i) / (n-1)",          linspace_me_1 },
-	{ "me_2", "me_1 after exact power-of-two scaling",    linspace_me_2 },
+	{ "md_1", "me_1 after exact power-of-two scaling",    linspace_md_1 },
+	{ "md_2", "md_1 with one fma in the weighted sum",    linspace_md_2 },
 };
 
 #define IMPL_COUNT ((int)(sizeof(g_impls) / sizeof(g_impls[0])))
@@ -70,7 +71,7 @@ static const impl_t g_impls[] =
 // 用例分类：决定摘要里跑哪些自检项
 typedef enum
 {
-	CASE_NORMAL = 0,    // 正常量级，me_2 应与 me_1 逐位相同
+	CASE_NORMAL = 0,    // 正常量级，md_1 应与 me_1 逐位相同
 	CASE_OVERFLOW = 1,  // me_1 的中间量会溢出的区间
 	CASE_DEGENERATE = 2 // 退化区间（span=0、次正规数、步长低于 1 ULP 等）
 } case_kind_t;
@@ -535,8 +536,8 @@ static void write_summary(const char *path, int sections)
 	if (sections & 1)
 	{
 		printf("\n  accuracy (maxULP/bad):\n");
-		printf("    %-27s %-12s %-12s %-12s %s\n",
-		       "case", "ds_1", "ds_2", "me_1", "me_2");
+		printf("    %-27s %-12s %-12s %-12s %-12s %s\n",
+		       "case", "ds_1", "ds_2", "me_1", "md_1", "md_2");
 		for (int j = 0; j < SUMMARY_ROW_COUNT; ++j)
 		{
 			int c = g_summary_rows[j];
@@ -545,12 +546,12 @@ static void write_summary(const char *path, int sections)
 			{
 				fmt_short(&g_acc[c][k], cell[k], sizeof(cell[k]));
 			}
-			printf("    %-27s %-12s %-12s %-12s %s\n",
-			       g_cases[c].title, cell[0], cell[1], cell[2], cell[3]);
+			printf("    %-27s %-12s %-12s %-12s %-12s %s\n",
+			       g_cases[c].title, cell[0], cell[1], cell[2], cell[3], cell[4]);
 		}
 	}
 
-	// 自检：正常区间的逐位一致 + me_2 从不产生 inf/nan
+	// 自检：正常区间的逐位一致 + md_1 从不产生 inf/nan
 	long diff_total = 0;
 	long m2_inf = 0;
 	long m1_overflow_inf = 0;
@@ -574,13 +575,13 @@ static void write_summary(const char *path, int sections)
 	if (sections & 1)
 	{
 		printf("\n  checks:\n");
-		printf("    me_2 identical to me_1 in normal cases : %s (%ld differing points)\n",
+		printf("    md_1 identical to me_1 in normal cases : %s (%ld differing points)\n",
 		       diff_total == 0 ? "PASS" : "FAIL", diff_total);
-		printf("    me_2 never yields inf/nan               : %s (%ld bad points)\n",
+		printf("    md_1 never yields inf/nan               : %s (%ld bad points)\n",
 		       m2_inf == 0 ? "PASS" : "FAIL", m2_inf);
 		if (overflow_cases > 0)
 		{
-			printf("    me_1 overflows where me_2 survives      : %s (%ld inf in %ld cases)\n",
+			printf("    me_1 overflows where md_1 survives      : %s (%ld inf in %ld cases)\n",
 			       m1_overflow_inf > 0 ? "PASS" : "N/A", m1_overflow_inf, overflow_cases);
 		}
 	}
